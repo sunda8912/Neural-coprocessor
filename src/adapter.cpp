@@ -196,6 +196,70 @@ namespace
         return true;
     }
 
+    // AdapterLuid= pins the neural work to one enumerated adapter. Unlike
+    // Display=, it does not depend on a monitor being attached to that GPU.
+    // A present but malformed key is reported as present/invalid so the
+    // selection path can fail closed instead of silently falling back.
+    bool read_adapter_luid_key(LUID &out, bool &present, char *why, size_t why_n)
+    {
+        present = false;
+        wchar_t path[MAX_PATH * 2] = {};
+        HMODULE h = nullptr;
+        static const int anchor = 0;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCWSTR>(&anchor), &h) || h == nullptr) return false;
+        const DWORD got_path = GetModuleFileNameW(h, path, MAX_PATH * 2);
+        if (got_path == 0 || got_path >= MAX_PATH * 2) return false;
+        wchar_t *sl = wcsrchr(path, L'\\');
+        if (sl == nullptr) return false;
+        sl[1] = L'\0';
+        wcscat_s(path, L"mgpu.ini");
+
+        FILE *f = nullptr;
+        if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr) return false;
+        static char buf[mgpu::config::MAX_BYTES + 2u];
+        const size_t got = fread(buf, 1, mgpu::config::MAX_BYTES + 1u, f);
+        fclose(f);
+        if (got > mgpu::config::MAX_BYTES) return false;
+        buf[got] = '\0';
+        const char *v = mgpu::config::find(buf, got, "AdapterLuid");
+        if (v == nullptr) return false;
+        present = true;
+
+        while (*v == ' ' || *v == '\t') ++v;
+        unsigned long high = 0, low = 0;
+        auto read_hex8 = [](const char *p, unsigned long &value) {
+            value = 0;
+            for (unsigned i = 0; i < 8; ++i)
+            {
+                const char c = p[i];
+                unsigned digit;
+                if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+                else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+                else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+                else return false;
+                value = (value << 4) | digit;
+            }
+            return true;
+        };
+        bool valid = v[0] == '0' && (v[1] == 'x' || v[1] == 'X') &&
+                     read_hex8(v + 2, high) && v[10] == '-' &&
+                     v[11] == '0' && (v[12] == 'x' || v[12] == 'X') &&
+                     read_hex8(v + 13, low);
+        const char *tail = v + 21;
+        while (*tail == ' ' || *tail == '\t') ++tail;
+        valid = valid && (*tail == '\0' || *tail == '\r' || *tail == '\n');
+        if (!valid)
+        {
+            snprintf(why, why_n, "expected AdapterLuid=0xHHHHHHHH-0xLLLLLLLL");
+            return false;
+        }
+        out.HighPart = static_cast<LONG>(high);
+        out.LowPart = static_cast<DWORD>(low);
+        why[0] = '\0';
+        return true;
+    }
+
     state &st()
     {
         static state s;
@@ -567,6 +631,42 @@ namespace
                         sel = static_cast<size_t>(-1);
                         rule = "none (refused: Display= is on a card that cannot do the neural work)";
                     }
+                }
+            }
+        }
+
+        // ---- Explicit AdapterLuid= takes final precedence over automatic
+        // selection and Display=. It is still constrained to one enumerated
+        // NVIDIA hardware candidate other than the game's adapter.
+        {
+            LUID requested{}; bool present = false; char why[160] = {};
+            const bool valid = read_adapter_luid_key(requested, present, why, sizeof why);
+            if (present)
+            {
+                size_t pick = static_cast<size_t>(-1);
+                size_t matches = 0;
+                if (valid)
+                    for (size_t c : cand)
+                        if (luid_eq(S.table[c].luid, requested)) { pick = c; ++matches; }
+                if (!valid || matches != 1)
+                {
+                    snprintf(line, sizeof line,
+                             "[MGPU][T2] REFUSING: AdapterLuid= is set but %s. It must match exactly one enumerated NVIDIA hardware adapter other than the game's adapter; automatic selection is disabled.",
+                             valid ? "does not identify exactly one eligible adapter" : why);
+                    mgpu::diag::error(line);
+                    sel = static_cast<size_t>(-1);
+                    rule = "none (refused: AdapterLuid invalid or unavailable)";
+                }
+                else
+                {
+                    sel = pick;
+                    degenerate = false;
+                    rule = "AdapterLuid= explicit adapter pin";
+                    snprintf(line, sizeof line,
+                             "[MGPU][T2] AdapterLuid= selected adapter[%zu] luid=0x%08X-0x%08X desc=\"%s\"",
+                             pick, (unsigned)requested.HighPart, (unsigned)requested.LowPart,
+                             S.table[pick].desc);
+                    mgpu::diag::info(line);
                 }
             }
         }
