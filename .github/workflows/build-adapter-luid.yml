@@ -1,0 +1,61 @@
+name: Build MGPU Adapter LUID pin
+
+on:
+  push:
+    branches:
+      - codex/adapter-luid-5090d-20261129
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      RESHADE_SHA: 18deaa52de0c425a78b329e9cb3c497281cd00ec
+      NGX_SHA: a291cc7d2cc642a51566f3dfd5376f635cd1b284
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch pinned headers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p _dl ext
+          curl -fsSL -o _dl/reshade.tar.gz "https://codeload.github.com/crosire/reshade/tar.gz/${RESHADE_SHA}"
+          tar -xzf _dl/reshade.tar.gz -C _dl "reshade-${RESHADE_SHA}/include"
+          mv "_dl/reshade-${RESHADE_SHA}/include" ext/reshade
+          curl -fsSL -o _dl/ngx.tar.gz "https://codeload.github.com/NVIDIA/DLSS/tar.gz/${NGX_SHA}"
+          tar -xzf _dl/ngx.tar.gz -C _dl --wildcards "*/include"
+          mv _dl/*/include ext/ngx
+          test -f ext/reshade/reshade.hpp
+          test -f ext/ngx/nvsdk_ngx.h
+
+      - name: Configure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -B build -A x64 2>&1 | tee configure.log
+          grep -q 'overlay panel ENABLED' configure.log
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release
+
+      - name: Stage install package
+        shell: bash
+        run: |
+          set -euo pipefail
+          addon=$(find build -type f -name 'mgpu_bridge.addon64' | head -n1)
+          test -n "$addon"
+          mkdir -p _deploy/reshade-shaders/Shaders
+          cp "$addon" _deploy/nvngx.dll_mgpu_bridge.addon64
+          cp assets/gpu1.ini assets/mgpu.ini assets/ReShade2.ini assets/README.txt assets/panel_simple.txt LICENSE _deploy/
+          cp assets/reshade-shaders/Shaders/mgpu_depth_tap.fx _deploy/reshade-shaders/Shaders/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MGPU-AdapterLuid-5090D
+          path: _deploy/
+          if-no-files-found: error
+          retention-days: 7
